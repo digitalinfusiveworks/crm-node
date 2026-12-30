@@ -1,0 +1,38 @@
+import { Router } from 'express';
+import { requireWorkspaceUser, requirePermission } from '../middleware/auth';
+import * as C from '../controllers/performance';
+const router = Router();
+router.use(requireWorkspaceUser, requirePermission('performance', 'read'));
+router.use((_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store');
+  next();
+});
+router.get('/meta', C.meta);
+router.get('/cycles', C.cycles);
+router.post('/cycles', requirePermission('performance', 'write'), C.cycles);
+router.get('/cycles/:id', C.cycleDetail);
+router.post('/cycles/:id/:action', C.cycleAction);
+router.get('/participants', C.participants);
+router.get('/participants/:id', C.participant);
+// Assignment and final approval are authorized against this cycle, not Settings grants.
+router.post('/participants/:id/actions/reassign', (req, _res, next) => {Object.assign(req.params, {action: 'reassign'}); next();}, C.participantAction);
+router.post('/participants/:id/actions/approve', (req, _res, next) => {Object.assign(req.params, {action: 'approve'}); next();}, C.participantAction);
+router.post('/participants/:id/actions/:action', C.participantAction);
+router.post('/participants/:id/released/:action', C.releasedAction);
+router.get('/participants/:id/files', C.fileList);
+router.post('/participants/:id/files', C.fileUpload);
+router.post('/files/:id/:action', C.fileAction);
+router.get('/files/:id/download', C.fileAction);
+router.get('/files/:id/preview', C.fileAction);
+router.get('/participants/:id/pdf', C.appraisalPdf);
+router.post('/participants/:id/email', C.email);
+router.get('/templates', C.templates);
+router.post('/templates', C.templates);
+router.post('/templates/:id', C.templates);
+router.get('/recommendations', C.recommendations);
+router.post('/recommendations', C.recommendations);
+router.post('/recommendations/:id', C.recommendations);
+router.get('/reports', C.reports);
+router.get('/audit', C.audit);
+router.get('/delivery', C.delivery);
+export default router;

@@ -1,0 +1,41 @@
+import test, { mock } from 'node:test';
+import assert from 'node:assert/strict';
+import * as access from '../src/services/clientDocumentAccess';
+import * as provider from '../src/services/emailProvider';
+import * as s3 from '../src/services/s3Service';
+import User from '../src/models/User';
+import FileAsset from '../src/models/FileAsset';
+import { ClientDocument as D, ClientDocumentVersion as V, ClientDocumentFileLink as L, ClientDocumentEvent as E } from '../src/models/ClientDocument';
+import { sendDocumentEmail, documentEmailTemplate } from '../src/services/clientDocumentEmail';
+test('document email permissions, attachment, concurrency, idempotency and uncertain delivery',async t=>{
+ const wid='111111111111111111111111',did='222222222222222222222222',vid='333333333333333333333333';
+ const env={...process.env};Object.assign(process.env,{NODE_ENV:'production',EMAIL_DELIVERY_MODE:'smtp',BREVO_SMTP_LOGIN:'test',BREVO_SMTP_KEY:'test',EMAIL_FROM_ADDRESS:'noreply@example.test'});
+ let row:any,messages:any[],denied=false,error:any=null,dbError=false;
+ const doc:any={_id:did,workspaceId:wid,currentVersionId:vid,revision:1,title:'Agreement',documentNumber:'CP-1',category:'Contract',sourceMode:'upload'};
+ const reset=()=>{row={_id:vid,versionNumber:1,revision:1,executionStatus:'Draft',lockedAt:null,originalFileId:'444444444444444444444444'};messages=[];denied=false;error=null;dbError=false;};
+ const req=(key='first'):any=>({params:{id:did},accountType:'owner',userId:wid,workspaceId:wid,body:{recipient:'client@example.test',replyTo:'office@example.test',versionId:vid,expectedDocumentRevision:1,expectedVersionRevision:1},get:()=>key});
+ mock.method(access,'assertAccess',async()=>{if(denied)throw Object.assign(Error('Denied'),{status:403});});
+ mock.method(access,'getDocument',async()=>({d:doc,client:{companyName:'Client Ltd',contactEmail:'client@example.test'}}));
+ mock.method(User,'findById',()=>({select:()=>({lean:async()=>({email:'office@example.test'})})}));
+ mock.method(V,'findOne',async()=>structuredClone(row));
+ mock.method(V,'findOneAndUpdate',async(f:any,u:any)=>{if(row.revision!==f.revision||row.lockedAt||row.executionStatus!=='Draft')return null;Object.assign(row,u.$set);row.revision++;return structuredClone(row);});
+ mock.method(V,'updateOne',async(f:any,u:any)=>{if(dbError)throw Error('DB failure');if(f['emailDispatch.claim']!==row.emailDispatch?.claim||f['emailDispatch.state']&&f['emailDispatch.state']!==row.emailDispatch.state)return {modifiedCount:0};for(const [k,v] of Object.entries(u.$set||{})){const a=k.split('.');if(a.length===2)row[a[0]][a[1]]=v;else row[k]=v;}row.revision++;return {modifiedCount:1};});
+ mock.method(D,'updateOne',async()=>({modifiedCount:1}));mock.method(E,'create',async()=>({}));mock.method(L,'findOne',async()=>({}));
+ mock.method(FileAsset,'findOne',async()=>({sizeBytes:100,key:'private',originalName:'agreement.pdf',mimeType:'application/pdf'}));
+ mock.method(s3,'getPresignedDownloadUrl',async()=> 'https://storage.example.test/private');
+ mock.method(provider,'getBrevoEmailProvider',()=>({name:'brevo-smtp',send:async(m:any)=>{messages.push(m);if(error)throw error;return {messageId:'mail-1'};}}));
+ try{
+ await t.test('attachment, reply address, automatic record and replay',async()=>{reset();await sendDocumentEmail(req());assert.equal(messages[0].replyTo,'office@example.test');assert.equal(messages[0].attachments[0].filename,'agreement.pdf');assert.equal(row.executionStatus,'Sent');assert.equal(row.emailDispatch.state,'SENT');await sendDocumentEmail(req());assert.equal(messages.length,1);await assert.rejects(()=>sendDocumentEmail(req('second')),(e:any)=>e.code==='ALREADY_SENT');});
+ await t.test('concurrent requests send only once',async()=>{reset();const rs=await Promise.allSettled([sendDocumentEmail(req()),sendDocumentEmail(req('second'))]);assert.equal(messages.length,1);assert.equal(rs.filter(r=>r.status==='fulfilled').length,1);});
+ await t.test('permission denial',async()=>{reset();denied=true;await assert.rejects(()=>sendDocumentEmail(req()),(e:any)=>e.status===403);assert.equal(messages.length,0);});
+ await t.test('missing file, invalid addresses and stale revision',async()=>{reset();row.originalFileId=null;await assert.rejects(()=>sendDocumentEmail(req()),(e:any)=>e.code==='FILE_REQUIRED');reset();let r=req();r.body.recipient='bad\r\nBcc: x';await assert.rejects(()=>sendDocumentEmail(r),(e:any)=>e.status===400);r=req();r.body.replyTo='noreply@example.test';await assert.rejects(()=>sendDocumentEmail(r),(e:any)=>e.status===400);r=req();r.body.expectedVersionRevision=0;await assert.rejects(()=>sendDocumentEmail(r),(e:any)=>e.code==='REVISION_CONFLICT');assert.equal(messages.length,0);});
+ await t.test('production uses Brevo even with an existing log-only setting',async()=>{reset();process.env.EMAIL_DELIVERY_MODE='log';await sendDocumentEmail(req());assert.equal(messages.length,1);assert.equal(row.emailDispatch.state,'SENT');assert.equal(row.recipientSnapshot.simulated,false);process.env.EMAIL_DELIVERY_MODE='smtp';});
+ await t.test('development bypass works without credentials and never contacts provider or S3',async()=>{reset();process.env.NODE_ENV='development';const login=process.env.BREVO_SMTP_LOGIN,key=process.env.BREVO_SMTP_KEY,from=process.env.EMAIL_FROM_ADDRESS;delete process.env.BREVO_SMTP_LOGIN;delete process.env.BREVO_SMTP_KEY;delete process.env.EMAIL_FROM_ADDRESS;const reads=(s3.getPresignedDownloadUrl as any).mock.callCount();await sendDocumentEmail(req());assert.equal(messages.length,0);assert.equal((s3.getPresignedDownloadUrl as any).mock.callCount(),reads);assert.equal(row.emailDispatch.state,'SIMULATED');assert.equal(row.recipientSnapshot.simulated,true);assert.equal(row.executionStatus,'Sent');await sendDocumentEmail(req());assert.equal(messages.length,0);process.env.NODE_ENV='production';await assert.rejects(()=>sendDocumentEmail(req()),(e:any)=>e.code==='SIMULATED_VERSION');Object.assign(process.env,{BREVO_SMTP_LOGIN:login,BREVO_SMTP_KEY:key,EMAIL_FROM_ADDRESS:from});});
+ await t.test('production without credentials fails without simulating',async()=>{reset();const key=process.env.BREVO_SMTP_KEY;delete process.env.BREVO_SMTP_KEY;await assert.rejects(()=>sendDocumentEmail(req()),(e:any)=>e.code==='EMAIL_NOT_CONFIGURED');assert.equal(row.executionStatus,'Draft');assert.equal(messages.length,0);process.env.BREVO_SMTP_KEY=key;});
+ await t.test('timeout locks against resending',async()=>{reset();error=Error('timeout');await assert.rejects(()=>sendDocumentEmail(req()),(e:any)=>e.code==='DELIVERY_UNCERTAIN');assert.equal(row.emailDispatch.state,'UNCERTAIN');assert.ok(row.lockedAt);await assert.rejects(()=>sendDocumentEmail(req('retry')),(e:any)=>e.code==='DELIVERY_UNCERTAIN');assert.equal(messages.length,1);});
+ await t.test('explicit rejection unlocks without recording sent',async()=>{reset();error=Object.assign(Error('reject'),{responseCode:550});await assert.rejects(()=>sendDocumentEmail(req()),(e:any)=>e.code==='EMAIL_REJECTED');assert.equal(row.executionStatus,'Draft');assert.equal(row.emailDispatch.state,'FAILED');assert.equal(row.lockedAt,null);});
+ await t.test('post-acceptance database failure cannot resend',async()=>{reset();dbError=true;await assert.rejects(()=>sendDocumentEmail(req()),(e:any)=>e.code==='EMAIL_RECORD_INCOMPLETE');assert.equal(row.emailDispatch.state,'SENDING');dbError=false;await assert.rejects(()=>sendDocumentEmail(req('retry')),(e:any)=>e.code==='DELIVERY_UNCERTAIN');assert.equal(messages.length,1);});
+ await t.test('quotation dispatch remains in its own workflow',async()=>{reset();doc.sourceMode='quotation';await assert.rejects(()=>sendDocumentEmail(req()),(e:any)=>e.code==='QUOTATION_WORKFLOW');doc.sourceMode='upload';assert.equal(messages.length,0);});
+ }finally{mock.restoreAll();for(const k of Object.keys(process.env))if(!(k in env))delete process.env[k];Object.assign(process.env,env);}
+});
+test('template escapes HTML, removes subject line breaks and explains replies',()=>{const m=documentEmailTemplate({clientName:'<script>x</script>',title:'Contract\r\nX',number:'CP-1',version:1,replyTo:'office@example.test',company:'Cubigent'});assert.ok(!m.html.includes('<script>'));assert.ok(!m.subject.includes('\n'));assert.ok(m.text.includes('office@example.test'));});
