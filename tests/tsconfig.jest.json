@@ -1,0 +1,13 @@
+{
+  // Type-check config for the Jest suites (tests/unit, tests/integration) and
+  // their helpers. Jest itself transpiles with @swc/jest (no type-checking), so
+  // run `npm run typecheck:tests` to catch type errors. The node:test suites in
+  // tests/*.test.ts keep using tests/tsconfig.json via ts-node.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "isolatedModules": true,
+    "allowJs": true,
+    "types": ["node", "jest"]
+  },
+  "include": ["./unit/**/*.ts", "./integration/**/*.ts", "./helpers/**/*.ts", "./mocks/**/*.ts", "./setup/**/*.ts", "../src/**/*"]
+}

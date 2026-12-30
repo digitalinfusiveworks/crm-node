@@ -1,0 +1,14 @@
+{
+  // Editor/type-check config for the test files only. The main tsconfig.json
+  // builds src/ (rootDir ./src), so tests/ isn't part of any project and VS Code
+  // can't see Node's types there. Tests run with ts-node (npm test) either way.
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "rootDir": "..",
+    "noEmit": true,
+    "declaration": false,
+    "declarationMap": false,
+    "types": ["node"]
+  },
+  "include": ["./**/*.ts", "../src/**/*"]
+}
